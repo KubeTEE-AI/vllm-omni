@@ -12,10 +12,9 @@
 #     v0.34.0 tag, so the overlay is never laid over a different base;
 #   * after: every overlaid file must equal the file in this checkout.
 #
-# A non-root user, vllm (uid/gid 10001, HOME /home/vllm), is created for
-# deployments that set runAsUser: 10001. The default user stays root, as in
-# the upstream image, until the serving path (JIT and compile caches,
-# model cache paths) has been run as that user on a GPU.
+# User: unchanged from upstream. The default is root; the base image also
+# has vLLM's non-root user, vllm (uid 2000, gid 0, HOME /home/vllm), for
+# deployments that set runAsUser: 2000. The workflow checks that user.
 #
 # Built only by .github/workflows/kubetee-image-build.yaml.
 
@@ -58,9 +57,7 @@ RUN set -eu; \
             "$m" "$site/entrypoints/openai/$m.py"; \
     done; \
     find "$site/entrypoints" "$site/config" -name '__pycache__' -prune -exec rm -rf {} +; \
-    rm -rf /opt/kubetee/overlay; \
-    groupadd --gid 10001 vllm; \
-    useradd --uid 10001 --gid 10001 --create-home --home-dir /home/vllm --shell /bin/sh vllm
+    rm -rf /opt/kubetee/overlay
 
 LABEL org.opencontainers.image.source="${SOURCE_URL}" \
       org.opencontainers.image.revision="${SOURCE_COMMIT}" \

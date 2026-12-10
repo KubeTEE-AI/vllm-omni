@@ -145,8 +145,9 @@ jobs:
           assert "ssl_context_factory" in inspect.signature(uvicorn.Config).parameters, uvicorn.__version__
           print("uvicorn", uvicorn.__version__)
           PY
-          docker run --rm "$LOCAL_IMAGE" sh -c 'id; getent passwd vllm'
-          test "$(docker run --rm --user vllm "$LOCAL_IMAGE" sh -c 'id -u; echo "$HOME"; test -w "$HOME" && echo writable')" = "$(printf '10001\n/home/vllm\nwritable')"
+          # Default user root (as upstream); upstream's non-root user is vllm, uid 2000, gid 0.
+          docker run --rm "$LOCAL_IMAGE" id
+          test "$(docker run --rm --user vllm "$LOCAL_IMAGE" sh -c 'id -u; id -g; echo "$HOME"; test -w "$HOME/.cache" && echo writable')" = "$(printf '2000\n0\n/home/vllm\nwritable')"
           # Every overlaid file in the image equals this checkout.
           docker run --rm "$LOCAL_IMAGE" cat /opt/kubetee/overlay.sha256 > /tmp/overlay.sha256
           cat /tmp/overlay.sha256

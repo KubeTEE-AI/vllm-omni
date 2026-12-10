@@ -41,5 +41,6 @@ Any failure returns 503.
 
 ## User
 
-The default user is root, as upstream. A `vllm` user (uid/gid 10001,
-`HOME=/home/vllm`) exists for deployments that set `runAsUser: 10001`.
+Unchanged from upstream: the default user is root, and the base image has
+vLLM's non-root user `vllm` (uid 2000, gid 0, `HOME=/home/vllm`, writable
+`~/.cache`) for deployments that set `runAsUser: 2000`.
