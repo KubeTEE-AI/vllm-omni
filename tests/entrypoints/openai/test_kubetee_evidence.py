@@ -362,6 +362,76 @@ def test_fresh_envelope_contract(ke, cert_pem, monkeypatch):
     assert "vm_config" in env["evidence"]
 
 
+def test_fresh_requests_are_serialized(ke, cert_pem, monkeypatch):
+    """Concurrent fresh requests never mint quotes or collect GPUs in parallel."""
+    _install_fakes(ke, cert_pem, bytes.fromhex("22" * 32))
+    monkeypatch.setattr(ke, "_GPU_COUNT", 1)
+    monkeypatch.setitem(sys.modules, "pynvml", _fake_pynvml(lambda n: n))
+    in_flight = {"now": 0, "max": 0}
+    real_aa, real_gpu = ke._aa_fetch, ke._collect_gpu_evidence
+
+    async def slow_aa(runtime_data_b64url):
+        in_flight["now"] += 1
+        in_flight["max"] = max(in_flight["max"], in_flight["now"])
+        try:
+            await asyncio.sleep(0.02)
+            return await real_aa(runtime_data_b64url)
+        finally:
+            in_flight["now"] -= 1
+
+    def gpu(nonce):
+        in_flight["now"] += 1
+        in_flight["max"] = max(in_flight["max"], in_flight["now"])
+        try:
+            return real_gpu(nonce)
+        finally:
+            in_flight["now"] -= 1
+
+    monkeypatch.setattr(ke, "_aa_fetch", slow_aa)
+    monkeypatch.setattr(ke, "_collect_gpu_evidence", gpu)
+
+    async def many():
+        nonces = [f"{i:02x}" * 32 for i in range(4)]
+        return await asyncio.gather(*(ke.fresh_envelope(n) for n in nonces))
+
+    envs = asyncio.run(many())
+    assert [e["nonce"] for e in envs] == [f"{i:02x}" * 32 for i in range(4)]
+    assert in_flight["max"] == 1
+
+
+@pytest.mark.parametrize(
+    "blob",
+    [
+        b" " + bytes(range(1, 31)) + b"\n",  # raw seed that starts and ends with whitespace bytes
+        bytes(range(32)),
+        b"\t" * 32,
+    ],
+)
+def test_raw_32_byte_seed_is_used_as_is(ke, monkeypatch, tmp_path, blob):
+    assert len(blob) == 32
+    path = tmp_path / "seed"
+    path.write_bytes(blob)
+    monkeypatch.setenv("KUBETEE_EVIDENCE_TEE_KEY", str(path))
+    assert ke._load_seed() == blob
+
+
+@pytest.mark.parametrize("text", ["ab" * 32, "AB" * 32 + "\n", "  " + "0f" * 32 + "\r\n"])
+def test_hex_seed_ignores_surrounding_whitespace(ke, monkeypatch, tmp_path, text):
+    path = tmp_path / "seed"
+    path.write_text(text)
+    monkeypatch.setenv("KUBETEE_EVIDENCE_TEE_KEY", str(path))
+    assert ke._load_seed() == bytes.fromhex(text.strip())
+
+
+@pytest.mark.parametrize("blob", [b"", b"x" * 31, b"x" * 33, b"zz" * 32, b"ab" * 31])
+def test_bad_seed_file_is_refused(ke, monkeypatch, tmp_path, blob):
+    path = tmp_path / "seed"
+    path.write_bytes(blob)
+    monkeypatch.setenv("KUBETEE_EVIDENCE_TEE_KEY", str(path))
+    with pytest.raises(ValueError):
+        ke._load_seed()
+
+
 # ------------------------------------------------------------- the route
 
 

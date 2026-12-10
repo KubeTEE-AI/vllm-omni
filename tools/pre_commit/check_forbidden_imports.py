@@ -70,7 +70,7 @@ CHECK_IMPORTS = {
             "vllm_omni/entrypoints/openai/api_server.py",
             "vllm_omni/entrypoints/openai/audio_utils_mixin.py",
             "vllm_omni/entrypoints/openai/image_api_utils.py",
-            # KubeTEE evidence relay: stdlib-only encoding, byte-identical to the SGLang backend.
+            # KubeTEE evidence relay: stdlib base64 encoding, byte-identical to the SGLang backend.
             "vllm_omni/entrypoints/openai/kubetee_evidence.py",
             "vllm_omni/entrypoints/openai/protocol/images.py",
             "vllm_omni/entrypoints/openai/serving_chat.py",
@@ -127,7 +127,7 @@ CHECK_IMPORTS = {
             "vllm_omni/diffusion/profiler/diffusion_pipeline_profiler.py",
             "vllm_omni/distributed/omni_connectors/utils/env.py",
             "vllm_omni/entrypoints/cli/logo.py",
-            # KubeTEE evidence relay: stdlib-only, byte-identical to the SGLang backend.
+            # KubeTEE evidence relay: stdlib re, matching the SGLang backend.
             "vllm_omni/entrypoints/openai/kubetee_evidence.py",
             "vllm_omni/entrypoints/openai/serving_speech.py",
             "vllm_omni/experimental/fullduplex/joyvl/memory/memory.py",

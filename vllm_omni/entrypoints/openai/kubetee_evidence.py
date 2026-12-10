@@ -74,11 +74,18 @@ Notes:
     none); quote verification uses DCAP collateral.
   * A request without a nonce receives the epoch quote and no signature.
 
-Crypto is self-contained (stdlib only): no new serving-path dependency.
-Ed25519 is the deterministic RFC 8032 construction (pinned by known-answer
-vectors in ``tests/entrypoints/openai/test_kubetee_evidence.py``); the X.509
-walk extracts exactly the DER SubjectPublicKeyInfo and notAfter from the
-serving leaf.
+Signing uses ``cryptography``'s Ed25519 (constant-time). JCS, the X.509
+walk (exactly the DER SubjectPublicKeyInfo and notAfter of the serving leaf)
+and a pure-Python RFC 8032 reference are stdlib only; the reference is used
+for verification and known-answer tests
+(``tests/entrypoints/openai/test_kubetee_evidence.py``), never to sign.
+Ed25519 is deterministic, so both give the same signature bytes.
+
+Paths: only ``GET /kubetee/evidence`` is served. The SGLang backend's second
+path, ``/v1/kubetee/evidence``, is not.
+
+Fresh-evidence requests are serialized (one CPU quote mint and one GPU
+collection at a time).
 
 Fail-closed: AA failure or missing key material returns 503, never a
 fabricated or partially bound evidence envelope.
@@ -123,8 +130,8 @@ _PEM_CERT_BEGIN: Final = "-----BEGIN CERTIFICATE-----"
 _PEM_CERT_END: Final = b"-----END CERTIFICATE-----"
 
 # fastapi/aiohttp exist in the serving image but not in pure-logic contexts
-# (the conformance test). Import them lazily so the crypto core above is
-# importable with the stdlib alone.
+# (the conformance test). Import them lazily so the encoding and reference
+# code above is importable with the stdlib alone.
 try:  # pragma: no cover - exercised in the serving image
     from fastapi import APIRouter
     from fastapi.responses import JSONResponse
@@ -482,14 +489,22 @@ def _spki_tlv(raw_pub: bytes) -> bytes:
 
 
 def _load_seed() -> bytes | None:
+    """Seed from ``KUBETEE_EVIDENCE_TEE_KEY``: exactly 32 raw bytes, or 64 hex.
+
+    A 32-byte file is the raw seed as is (any byte value, whitespace
+    included); otherwise the file is text, 64 hex digits, surrounding
+    whitespace ignored.
+    """
     path = os.environ.get("KUBETEE_EVIDENCE_TEE_KEY", "")
     if not path:
         return None
-    blob = open(path, "rb").read().strip()
-    if re.fullmatch(rb"[0-9a-fA-F]{64}", blob):
-        return bytes.fromhex(blob.decode("ascii"))
+    with open(path, "rb") as f:
+        blob = f.read()
     if len(blob) == 32:
         return blob
+    text = blob.strip()
+    if re.fullmatch(rb"[0-9a-fA-F]{64}", text):
+        return bytes.fromhex(text.decode("ascii"))
     raise ValueError("KUBETEE_EVIDENCE_TEE_KEY must be 32 raw bytes or 64 hex")
 
 
@@ -770,7 +785,7 @@ async def _mint_epoch() -> _Epoch:
 def signature_input(quote_b64: str, nonce_hex: str, epoch_id: str, counter: int) -> bytes:
     """Normative Layer-2 signature input (see module docstring).
 
-    SHA-256(quote_bytes) || SHA-256(nonce_16_bytes) || epoch_id || counter(8B).
+    SHA-256(quote_bytes) || SHA-256(nonce_32_bytes) || epoch_id || counter(8B).
     Byte-identical to the SGLang backend and to the client verification steps.
     """
     nonce = (nonce_hex or "").strip().lower()
@@ -861,7 +876,20 @@ def _evidence_digest(gpus_json: str, nonce: bytes) -> str:
     return "sha256:" + h.hexdigest()
 
 
+_fresh_lock: Final = asyncio.Lock()
+
+
 async def fresh_envelope(nonce_hex: str) -> dict[str, Any]:
+    """Fresh CPU + GPU evidence bound to the caller nonce, one request at a time.
+
+    Concurrent requests wait: each one mints its own CPU quote and runs the
+    GPU attestation calls, and those must not run in parallel.
+    """
+    async with _fresh_lock:
+        return await _fresh_envelope(nonce_hex)
+
+
+async def _fresh_envelope(nonce_hex: str) -> dict[str, Any]:
     """Fresh CPU + GPU evidence bound to the caller nonce (strong-freshness path).
 
     One nonce in -> a freshly-minted CPU TDX quote (caller nonce in
