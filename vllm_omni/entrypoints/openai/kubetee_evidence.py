@@ -6,7 +6,9 @@ Ported from the KubeTEE SGLang serving image (``sglang/srt/entrypoints/
 kubetee_evidence.py``) so that a measured gateway reads the same evidence
 contract from either backend. The envelope, request parameters and
 fail-closed behaviour are byte-for-byte the same; only the serving
-certificate lookup (``register``) and the default keyset domain differ.
+certificate lookup (``register``), the default keyset domain and the signing
+backend (``cryptography``, constant-time; same deterministic signatures)
+differ.
 
 The route relays the in-guest attestation agent
 (``127.0.0.1:8006/aa/evidence``, loopback only) over the mTLS listener. It is
@@ -315,6 +317,11 @@ def cert_spki_and_not_after(cert_pem: bytes) -> tuple[bytes, str]:
 
 
 # ----------------------------------------------------- Ed25519 (RFC 8032)
+#
+# Pure-Python reference implementation. It is variable-time and is NOT used
+# to sign on the serving path: ``_TeeKeypair`` signs with ``cryptography``
+# (constant-time). Ed25519 is deterministic, so both produce the same bytes;
+# the reference is kept for the known-answer tests and for verification.
 
 
 _P: Final = 2**255 - 19
@@ -400,7 +407,7 @@ def ed25519_public_key(seed: bytes) -> bytes:
 
 
 def ed25519_sign(seed: bytes, message: bytes) -> bytes:
-    """Deterministic RFC 8032 Ed25519 signature (64 bytes)."""
+    """Deterministic RFC 8032 Ed25519 signature (64 bytes); reference only."""
     a, prefix = _ed_expand(seed)
     big_a = _ed_compress(_ed_scalarmult(_B, a))
     r = int.from_bytes(hashlib.sha512(prefix + message).digest(), "little") % _L
@@ -441,10 +448,15 @@ class _TeeKeypair:
     """
 
     def __init__(self, seed: bytes | None = None) -> None:
+        # Constant-time signing; without ``cryptography`` this raises and the
+        # route fails closed (503).
+        from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+        from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
+
         if seed is not None and len(seed) != 32:
             raise ValueError("tee-pubkey seed must be 32 bytes")
-        self._seed: Final = seed if seed is not None else os.urandom(32)
-        raw_pub = ed25519_public_key(self._seed)
+        self._key: Final = Ed25519PrivateKey.from_private_bytes(seed if seed is not None else os.urandom(32))
+        raw_pub = self._key.public_key().public_bytes(Encoding.Raw, PublicFormat.Raw)
         self.x: Final = base64.urlsafe_b64encode(raw_pub).decode("ascii").rstrip("=")
         self.spki_sha256: Final = hashlib.sha256(_spki_tlv(raw_pub)).hexdigest()
 
@@ -452,7 +464,7 @@ class _TeeKeypair:
         return {"name": "tee-pubkey", "kty": "OKP", "crv": "Ed25519", "alg": "EdDSA", "use": "sig", "x": self.x}
 
     def sign(self, message: bytes) -> bytes:
-        return ed25519_sign(self._seed, message)
+        return self._key.sign(message)
 
 
 def _spki_tlv(raw_pub: bytes) -> bytes:

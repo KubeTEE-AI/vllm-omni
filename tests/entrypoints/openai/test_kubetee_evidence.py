@@ -174,6 +174,23 @@ def test_ed25519_matches_cryptography(ke):
     assert ke._TeeKeypair(seed).spki_sha256 == hashlib.sha256(spki).hexdigest()
 
 
+def test_keypair_signs_with_cryptography_not_reference(ke, monkeypatch):
+    """The serving key never touches the variable-time reference code."""
+
+    def _forbidden(*_a, **_k):
+        raise AssertionError("reference Ed25519 used on the serving path")
+
+    seed = bytes.fromhex("5a" * 32)
+    expected_pub = ke.ed25519_public_key(seed)
+    expected_sig = ke.ed25519_sign(seed, b"evidence")
+    for name in ("ed25519_public_key", "ed25519_sign", "_ed_scalarmult"):
+        monkeypatch.setattr(ke, name, _forbidden)
+    pair = ke._TeeKeypair(seed)
+    assert ke._b64u_decode(pair.x) == expected_pub
+    assert pair.sign(b"evidence") == expected_sig
+    assert not hasattr(pair, "_seed")
+
+
 @pytest.mark.parametrize(
     "make_key",
     [

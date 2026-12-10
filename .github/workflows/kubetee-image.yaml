@@ -141,6 +141,8 @@ jobs:
         run: |
           set -eu
           docker run --rm "$LOCAL_IMAGE" ffmpeg -hide_banner -version | head -n 1
+          # The evidence route signs with cryptography's Ed25519 (constant-time).
+          docker run --rm "$LOCAL_IMAGE" python3 -c 'import cryptography; from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey; Ed25519PrivateKey.generate().sign(b"x"); print("cryptography", cryptography.__version__)'
           docker run --rm -i "$LOCAL_IMAGE" python3 - <<'PY'
           import ast
           import importlib.util
