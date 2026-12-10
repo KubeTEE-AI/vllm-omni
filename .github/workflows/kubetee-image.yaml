@@ -1,0 +1,91 @@
+# KubeTEE image: ghcr.io/kubetee-ai/vllm-omni
+#
+# Lays the KubeTEE overlay (docker/kubetee/Dockerfile) over the official
+# vllm/vllm-omni:v0.34.0 image, pinned by the digest of its multi-architecture
+# index, and checks the result.
+#
+#   pull_request -> kubetee-v0.34.0   lint, build, verify, test. Nothing is pushed.
+#   workflow_dispatch                 the same, never publishes.
+#   push to kubetee-v0.34.0           the same, then publishes an immutable tag,
+#                                     signs the digest (keyless, Sigstore), attaches
+#                                     a provenance attestation, verifies both, and
+#                                     records source commit, run and digest.
+#
+# The build itself is kubetee-image-build.yaml. Only the `release` job, on a
+# push to the base branch, gets packages: write and id-token: write.
+
+name: kubetee-image
+
+on:
+  pull_request:
+    branches: [kubetee-v0.34.0]
+  push:
+    branches: [kubetee-v0.34.0]
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+env:
+  PUBLISH_BRANCH: kubetee-v0.34.0
+  UPSTREAM_VERSION: v0.34.0
+
+defaults:
+  run:
+    shell: bash  # bash -eo pipefail
+
+jobs:
+  lint:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+
+      - name: pre-commit on the files this branch changes
+        env:
+          # Same skips as upstream's pre-commit workflow, plus the DCO hook.
+          SKIP: check-mark,markdownlint-cli2,shellcheck,mypy-3.10,signoff-commit
+        run: |
+          set -eu
+          base="$(git merge-base "origin/${PUBLISH_BRANCH}" HEAD 2>/dev/null || true)"
+          if [ -z "$base" ] || [ "$base" = "$(git rev-parse HEAD)" ]; then
+            base="$(git rev-list -n 1 "${UPSTREAM_VERSION}")"
+          fi
+          git diff -z --name-only --diff-filter=ACMR "$base" HEAD > /tmp/changed
+          if [ ! -s /tmp/changed ]; then echo "no changed files"; exit 0; fi
+          tr '\0' '\n' < /tmp/changed
+          python -m pip install --disable-pip-version-check pre-commit==4.7.0
+          xargs -0 pre-commit run --show-diff-on-failure --files < /tmp/changed
+          git diff -z --name-only --diff-filter=ACMR "$base" HEAD -- tests \
+            | xargs -0 -r python tools/pre_commit/check_test_marks.py
+
+  validate:
+    needs: lint
+    if: github.event_name != 'push'
+    permissions:
+      contents: read
+    uses: ./.github/workflows/kubetee-image-build.yaml
+    with:
+      publish: false
+
+  release:
+    needs: lint
+    if: github.event_name == 'push' && github.ref == 'refs/heads/kubetee-v0.34.0'
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
+    uses: ./.github/workflows/kubetee-image-build.yaml
+    with:
+      publish: true

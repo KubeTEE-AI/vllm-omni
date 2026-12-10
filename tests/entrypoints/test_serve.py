@@ -213,6 +213,39 @@ def test_video_output_warmup_cli_options() -> None:
     assert "video_output_warmup_timeout" not in normalized
 
 
+def test_health_only_port_cli_option() -> None:
+    """KubeTEE --health-only-port: parsed, kept out of the engine, mTLS-gated."""
+    argv = ["serve", "fake-model", "--omni"]
+    assert _parse_serve_args(argv).health_only_port is None
+    strict = [
+        *argv,
+        "--ssl-certfile",
+        "/certs/tls.crt",
+        "--ssl-keyfile",
+        "/certs/tls.key",
+        "--ssl-ca-certs",
+        "/certs/ca.pem",
+        "--ssl-cert-reqs",
+        "2",
+        "--health-only-port",
+        "8081",
+    ]
+    args = _parse_serve_args(strict)
+    assert args.health_only_port == 8081
+    assert args.get_explicit_kwargs_dict()["health_only_port"] == 8081
+    normalized = normalize_and_validate_diffusion_engine_ingress_kwargs({"health_only_port": 8081}, stage_id=0)
+    assert "health_only_port" not in normalized
+
+    # validate() refuses the listener unless the API port requires client
+    # certificates, and refuses it on the API port (8000 is vLLM's default).
+    with pytest.raises(ValueError, match="--ssl-cert-reqs 2"):
+        OmniServeCommand().validate(_parse_serve_args([*argv, "--health-only-port", "8081"]))
+    with pytest.raises(ValueError, match="must differ from --port"):
+        OmniServeCommand().validate(_parse_serve_args([*strict, "--port", "8081"]))
+    with pytest.raises(ValueError, match="must differ from --port"):
+        OmniServeCommand().validate(_parse_serve_args([*strict[:-1], "8000"]))
+
+
 @pytest.mark.parametrize("api_server_count", [1, 2])
 def test_websocket_compression_is_an_opt_in_frontend_option(api_server_count: int) -> None:
     argv = ["serve", "fake-model", "--omni", "--api-server-count", str(api_server_count)]

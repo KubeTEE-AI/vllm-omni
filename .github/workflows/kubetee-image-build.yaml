@@ -1,0 +1,283 @@
+# Reusable: build, verify and test ghcr.io/kubetee-ai/vllm-omni, and publish it
+# when the caller asks (only kubetee-image.yaml's push job does, with write
+# permissions; pull requests call it read-only). The image that is published
+# is the one this job built and tested.
+#
+# amd64 only. The base is ~12 GB compressed, so the job frees runner disk first
+# and builds with the default docker driver (one image store, no buildx cache).
+# Untrusted values reach shell steps through env, never through ${{ }} in run.
+
+name: kubetee-image-build
+
+on:
+  workflow_call:
+    inputs:
+      publish:
+        description: "Push, sign and attest (push to the base branch only)."
+        type: boolean
+        required: true
+
+env:
+  REGISTRY: ghcr.io
+  IMAGE_NAME: kubetee-ai/vllm-omni
+  UPSTREAM_VERSION: v0.34.0
+  # vllm/vllm-omni:v0.34.0, multi-architecture index (upstream commit
+  # 06a28821a7f72bdb436c3df656b10f67fded0846).
+  BASE_IMAGE: vllm/vllm-omni:v0.34.0@sha256:9ebe23bf849e2cc2c0d474db6fbb964ca81ba0cee912b8c21b4bd38b5d1c0791
+  PUBLISH_BRANCH: kubetee-v0.34.0
+
+defaults:
+  run:
+    shell: bash  # bash -eo pipefail
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 150
+    env:
+      PUBLISH: ${{ inputs.publish }}
+      PR_NUMBER: ${{ github.event.number }}
+    steps:
+      - name: Free disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL /usr/local/share/boost 2>/dev/null || true
+          sudo docker image prune -af >/dev/null 2>&1 || true
+          df -h /
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Resolve tag
+        run: |
+          set -eu
+          short="$(printf '%s' "$GITHUB_SHA" | cut -c1-12)"
+          if [ "$PUBLISH" = "true" ]; then
+            test "$GITHUB_EVENT_NAME" = push
+            test "$GITHUB_REF" = "refs/heads/${PUBLISH_BRANCH}"
+            tag="${UPSTREAM_VERSION}-kubetee-${short}-$(date -u +%Y%m%d%H%M)"
+          elif [ -n "${PR_NUMBER}" ]; then
+            tag="pr-${PR_NUMBER}-${short}-validation"
+          else
+            tag="manual-${GITHUB_RUN_ID}-validation"
+          fi
+          echo "TAG=${tag}" >> "$GITHUB_ENV"
+          echo "LOCAL_IMAGE=${REGISTRY}/${IMAGE_NAME}:${tag}" >> "$GITHUB_ENV"
+          echo "tag=${tag} publish=${PUBLISH}"
+
+      - name: Pull the pinned base
+        run: |
+          set -eu
+          for i in 1 2 3 4; do
+            if docker pull --platform linux/amd64 "$BASE_IMAGE"; then exit 0; fi
+            echo "pull attempt $i failed; retrying" >&2
+            sleep $((i * 20))
+          done
+          exit 1
+
+      - name: Build
+        run: |
+          set -eu
+          DOCKER_BUILDKIT=1 docker build \
+            --platform linux/amd64 \
+            --pull=false \
+            --build-arg BASE_IMAGE="$BASE_IMAGE" \
+            --build-arg SOURCE_COMMIT="$GITHUB_SHA" \
+            --build-arg SOURCE_URL="${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}" \
+            -f docker/kubetee/Dockerfile \
+            -t "$LOCAL_IMAGE" \
+            .
+          docker image inspect "$LOCAL_IMAGE" --format '{{json .Config.Labels}}'
+          df -h /
+
+      - name: Verify ffmpeg, the MiniMax-H3 pipelines and the overlay
+        run: |
+          set -eu
+          docker run --rm "$LOCAL_IMAGE" ffmpeg -hide_banner -version > /tmp/ffmpeg-version.txt
+          head -n 1 /tmp/ffmpeg-version.txt
+          # The evidence route signs with cryptography's Ed25519 (constant-time).
+          docker run --rm "$LOCAL_IMAGE" python3 -c 'import cryptography; from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey; Ed25519PrivateKey.generate().sign(b"x"); print("cryptography", cryptography.__version__)'
+          docker run --rm -i "$LOCAL_IMAGE" python3 - <<'PY'
+          import ast
+          import importlib.util
+          import pathlib
+
+          site = pathlib.Path(list(importlib.util.find_spec("vllm_omni").submodule_search_locations)[0])
+          assert str(site) == "/usr/local/lib/python3.12/dist-packages/vllm_omni", site
+
+          # Diffusion registry: both MiniMax-H3 pipelines, read without importing torch.
+          tree = ast.parse((site / "diffusion/registry.py").read_text())
+          models = None
+          for node in ast.walk(tree):
+              targets = []
+              if isinstance(node, ast.Assign):
+                  targets = node.targets
+              elif isinstance(node, ast.AnnAssign):
+                  targets = [node.target]
+              if any(isinstance(t, ast.Name) and t.id == "_DIFFUSION_MODELS" for t in targets):
+                  models = ast.literal_eval(node.value)
+          assert models is not None, "_DIFFUSION_MODELS not found"
+          want = {
+              "MiniMaxH3Pipeline": ("minimax_h3", "pipeline_minimax_h3"),
+              "MiniMaxH3ImagePipeline": ("minimax_h3", "pipeline_minimax_h3_image"),
+          }
+          for cls, (pkg, mod) in want.items():
+              entry = models[cls]
+              assert tuple(entry[:2]) == (pkg, mod), (cls, entry)
+              path = site / "diffusion/models" / pkg / f"{mod}.py"
+              defined = {n.name for n in ast.walk(ast.parse(path.read_text())) if isinstance(n, ast.ClassDef)}
+              assert cls in defined, (cls, path)
+              print(f"pipeline {cls}: {path.relative_to(site)}")
+
+          for mod in ("kubetee_health", "kubetee_evidence"):
+              assert (site / "entrypoints/openai" / f"{mod}.py").is_file(), mod
+          api = (site / "entrypoints/openai/api_server.py").read_text()
+          assert "register_kubetee_evidence(app, args)" in api
+          assert "health_only_listener(app, args)" in api
+          assert '"--health-only-port"' in (site / "entrypoints/cli/serve.py").read_text()
+          print("overlay present")
+
+          # The strict-mTLS listener's TLS 1.3 minimum needs uvicorn's ssl_context_factory (>= 0.47).
+          import inspect
+
+          import uvicorn
+
+          assert "ssl_context_factory" in inspect.signature(uvicorn.Config).parameters, uvicorn.__version__
+          print("uvicorn", uvicorn.__version__)
+          PY
+          # Default user root (as upstream); upstream's non-root user is vllm, uid 2000, gid 0.
+          docker run --rm "$LOCAL_IMAGE" id
+          test "$(docker run --rm --user vllm "$LOCAL_IMAGE" sh -c 'id -u; id -g; echo "$HOME"; test -w "$HOME/.cache" && echo writable')" = "$(printf '2000\n0\n/home/vllm\nwritable')"
+          # Every overlaid file in the image equals this checkout.
+          docker run --rm "$LOCAL_IMAGE" cat /opt/kubetee/overlay.sha256 > /tmp/overlay.sha256
+          cat /tmp/overlay.sha256
+          (cd vllm_omni && sha256sum -c /tmp/overlay.sha256)
+          test "$(wc -l < /tmp/overlay.sha256)" -eq 6
+
+      - name: Import the MiniMax-H3 pipelines (CPU runner)
+        run: |
+          docker run --rm "$LOCAL_IMAGE" python3 -c '
+          import importlib
+          for m in ("pipeline_minimax_h3", "pipeline_minimax_h3_image"):
+              importlib.import_module("vllm_omni.diffusion.models.minimax_h3." + m)
+              print("import ok:", m)
+          '
+
+      - name: Unit tests inside the image
+        run: |
+          set -eu
+          # Test-only packages go into a throwaway container, never the image.
+          # Versions are the repository's own dev pins (pyproject.toml).
+          docker run --rm --user 0 -v "$PWD:/src:ro" -w /tmp -e PYTHONDONTWRITEBYTECODE=1 "$LOCAL_IMAGE" sh -euc '
+            python3 -m pip install --quiet --disable-pip-version-check --root-user-action=ignore \
+              pytest==9.1.0 pytest-asyncio==1.4.0 pytest-mock==3.14.0 pytest-xdist==3.8.0
+            python3 -c "import fastapi, uvicorn"
+            python3 -c "import cryptography" 2>/dev/null || python3 -m pip install --quiet --disable-pip-version-check --root-user-action=ignore cryptography==51.0.1
+            python3 -c "import httpx" 2>/dev/null || python3 -m pip install --quiet --disable-pip-version-check --root-user-action=ignore httpx==0.29.0
+            common="-p no:cacheprovider --noconftest --import-mode=importlib -c /src/pyproject.toml --rootdir /src -q"
+            python3 -m pytest $common -n 4 \
+              /src/tests/entrypoints/openai/test_kubetee_health.py \
+              /src/tests/entrypoints/openai/test_kubetee_evidence.py
+            python3 -m pytest $common -n 0 /src/tests/entrypoints/test_serve.py -k health_only_port
+            python3 -m pytest $common -n 0 /src/tests/entrypoints/duplex/test_warmup_tls.py
+          '
+
+      - name: Install Cosign
+        if: env.PUBLISH == 'true'
+        uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+
+      - name: Push the immutable tag
+        if: env.PUBLISH == 'true'
+        env:
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -eu
+          printf '%s' "$GHCR_TOKEN" | docker login "$REGISTRY" -u "$GITHUB_ACTOR" --password-stdin
+          if docker manifest inspect "$LOCAL_IMAGE" >/dev/null 2>&1; then
+            echo "tag ${TAG} already exists; tags are never reused" >&2
+            exit 1
+          fi
+          for i in 1 2 3 4 5; do
+            if docker push "$LOCAL_IMAGE"; then break; fi
+            if [ "$i" -eq 5 ]; then exit 1; fi
+            echo "push attempt $i failed; retrying" >&2
+            sleep $((i * 20))
+          done
+          docker image inspect "$LOCAL_IMAGE" --format '{{range .RepoDigests}}{{println .}}{{end}}' > /tmp/repo-digests.txt
+          ref="$(grep -m 1 "^${REGISTRY}/${IMAGE_NAME}@sha256:" /tmp/repo-digests.txt)"
+          digest="${ref#*@}"
+          case "$digest" in sha256:????????????????????????????????????????????????????????????????) ;; *) echo "bad digest: $ref" >&2; exit 1 ;; esac
+          echo "IMAGE_DIGEST=${digest}" >> "$GITHUB_ENV"
+          echo "IMAGE_REF=${REGISTRY}/${IMAGE_NAME}@${digest}" >> "$GITHUB_ENV"
+          echo "pushed ${REGISTRY}/${IMAGE_NAME}:${TAG}@${digest}"
+
+      - name: Sign, attest provenance and verify
+        if: env.PUBLISH == 'true'
+        run: |
+          set -eu
+          # Keyless signing identity: this reusable workflow, called from the base branch.
+          identity="${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/.github/workflows/kubetee-image-build.yaml@refs/heads/${PUBLISH_BRANCH}"
+          issuer="https://token.actions.githubusercontent.com"
+          mkdir -p /tmp/release
+          cosign sign --yes --bundle /tmp/release/cosign-bundle.json "$IMAGE_REF"
+          python3 - <<'PY' > /tmp/release/provenance.json
+          import json, os
+          run = f"{os.environ['GITHUB_SERVER_URL']}/{os.environ['GITHUB_REPOSITORY']}/actions/runs/{os.environ['GITHUB_RUN_ID']}"
+          print(json.dumps({
+              "buildType": "kubetee-vllm-omni-overlay/v1",
+              "builder": {"id": run},
+              "invocation": {
+                  "configSource": {
+                      "uri": f"git+{os.environ['GITHUB_SERVER_URL']}/{os.environ['GITHUB_REPOSITORY']}@{os.environ['GITHUB_REF']}",
+                      "digest": {"sha1": os.environ["GITHUB_SHA"]},
+                      "entryPoint": ".github/workflows/kubetee-image-build.yaml",
+                  },
+                  "parameters": {"baseImage": os.environ["BASE_IMAGE"], "tag": os.environ["TAG"]},
+              },
+              "materials": [
+                  {"uri": f"pkg:docker/{os.environ['BASE_IMAGE'].split('@')[0]}", "digest": {"sha256": os.environ["BASE_IMAGE"].split("@sha256:")[1]}},
+                  {"uri": f"git+{os.environ['GITHUB_SERVER_URL']}/{os.environ['GITHUB_REPOSITORY']}", "digest": {"sha1": os.environ["GITHUB_SHA"]}},
+              ],
+          }, indent=2))
+          PY
+          cosign attest --yes --type slsaprovenance --predicate /tmp/release/provenance.json "$IMAGE_REF"
+          cosign verify --certificate-identity "$identity" --certificate-oidc-issuer "$issuer" "$IMAGE_REF" \
+            > /tmp/release/cosign-verify.json
+          cosign verify-attestation --type slsaprovenance --certificate-identity "$identity" --certificate-oidc-issuer "$issuer" "$IMAGE_REF" \
+            > /tmp/release/provenance-verify.json
+          python3 - <<'PY' > /tmp/release/release.json
+          import json, os
+          print(json.dumps({
+              "image": f"{os.environ['REGISTRY']}/{os.environ['IMAGE_NAME']}:{os.environ['TAG']}@{os.environ['IMAGE_DIGEST']}",
+              "digest": os.environ["IMAGE_DIGEST"],
+              "tag": os.environ["TAG"],
+              "base_image": os.environ["BASE_IMAGE"],
+              "source_repository": f"{os.environ['GITHUB_SERVER_URL']}/{os.environ['GITHUB_REPOSITORY']}",
+              "source_commit": os.environ["GITHUB_SHA"],
+              "source_ref": os.environ["GITHUB_REF"],
+              "run": f"{os.environ['GITHUB_SERVER_URL']}/{os.environ['GITHUB_REPOSITORY']}/actions/runs/{os.environ['GITHUB_RUN_ID']}/attempts/{os.environ['GITHUB_RUN_ATTEMPT']}",
+              "signature": "cosign keyless; bundle in cosign-bundle.json, verification in cosign-verify.json",
+              "provenance": "slsaprovenance attestation; predicate in provenance.json, verification in provenance-verify.json",
+          }, indent=2))
+          PY
+          cat /tmp/release/release.json
+          {
+            echo "### Published"
+            echo
+            echo '```'
+            echo "${REGISTRY}/${IMAGE_NAME}:${TAG}@${IMAGE_DIGEST}"
+            echo '```'
+            echo
+            echo "- source commit: \`${GITHUB_SHA}\`"
+            echo "- base: \`${BASE_IMAGE}\`"
+            echo "- verify: \`cosign verify --certificate-identity '${identity}' --certificate-oidc-issuer '${issuer}' ${IMAGE_REF}\`"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload release record
+        if: env.PUBLISH == 'true'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: kubetee-vllm-omni-release-${{ env.TAG }}
+          path: /tmp/release/
+          if-no-files-found: error
+          retention-days: 90

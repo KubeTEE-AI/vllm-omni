@@ -100,6 +100,8 @@ _NON_STAGE_ENGINE_CLI_FIELDS = frozenset(
         "disable_websocket_compression",
         "command",
         "headless",
+        # KubeTEE frontend listener; consumed by the API server only.
+        "health_only_port",
         "model",
         "model_tag",
         "omni",

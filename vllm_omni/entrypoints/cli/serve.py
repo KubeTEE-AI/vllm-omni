@@ -38,6 +38,7 @@ from vllm_omni.entrypoints.openai.api_server import (
     omni_run_server,
     run_omni_api_server_worker_proc,
 )
+from vllm_omni.entrypoints.openai.kubetee_health import validate_health_only_args
 from vllm_omni.entrypoints.utils import mark_serve_cli_args, parse_stage_overrides, prepare_stage_config_inputs
 from vllm_omni.utils.tracking_parser import TrackingArgumentParser, TrackingNamespace
 
@@ -203,6 +204,9 @@ class OmniServeCommand(CLISubcommand):
             uvloop.run(omni_run_server(args))
 
     def validate(self, args: argparse.Namespace) -> None:
+        # KubeTEE: before the diffusion early return below.
+        validate_health_only_args(args)
+
         # Only the head owns stage-metric collection; API statistics default on.
         if (
             not bool(getattr(args, "headless", False))
@@ -416,6 +420,15 @@ class OmniServeCommand(CLISubcommand):
             metavar="SECONDS",
             help="Generation/encoding deadline for --video-output-warmup (default: 180 seconds). "
             "A failure or timeout aborts server startup.",
+        )
+        omni_config_group.add_argument(
+            "--health-only-port",
+            type=int,
+            default=None,
+            metavar="PORT",
+            help="KubeTEE: also listen on PORT (plain HTTP, same --host) and answer only GET /health "
+            "(404 for anything else), for Kubelet probes when the API port requires client certificates. "
+            "Requires --ssl-certfile, --ssl-keyfile, --ssl-ca-certs and --ssl-cert-reqs 2. Disabled when omitted.",
         )
         serve_parser.maybe_override_argument(
             omni_config_group,
