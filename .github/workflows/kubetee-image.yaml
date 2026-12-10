@@ -189,10 +189,7 @@ jobs:
           (cd vllm_omni && sha256sum -c /tmp/overlay.sha256)
           test "$(wc -l < /tmp/overlay.sha256)" -eq 5
 
-      # Informational: a GPU-less runner may not import every CUDA path. The
-      # required presence check is the registry/class check above.
-      - name: Import the MiniMax-H3 pipelines (CPU runner, informational)
-        continue-on-error: true
+      - name: Import the MiniMax-H3 pipelines (CPU runner)
         run: |
           docker run --rm "$LOCAL_IMAGE" python3 -c '
           import importlib

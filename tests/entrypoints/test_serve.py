@@ -228,19 +228,22 @@ def test_health_only_port_cli_option() -> None:
         "--ssl-cert-reqs",
         "2",
         "--health-only-port",
-        "8000",
+        "8081",
     ]
     args = _parse_serve_args(strict)
-    assert args.health_only_port == 8000
-    assert args.get_explicit_kwargs_dict()["health_only_port"] == 8000
-    normalized = normalize_and_validate_diffusion_engine_ingress_kwargs({"health_only_port": 8000}, stage_id=0)
+    assert args.health_only_port == 8081
+    assert args.get_explicit_kwargs_dict()["health_only_port"] == 8081
+    normalized = normalize_and_validate_diffusion_engine_ingress_kwargs({"health_only_port": 8081}, stage_id=0)
     assert "health_only_port" not in normalized
 
-    # validate() refuses the listener unless the API port requires client certificates.
+    # validate() refuses the listener unless the API port requires client
+    # certificates, and refuses it on the API port (8000 is vLLM's default).
     with pytest.raises(ValueError, match="--ssl-cert-reqs 2"):
-        OmniServeCommand().validate(_parse_serve_args([*argv, "--health-only-port", "8000"]))
+        OmniServeCommand().validate(_parse_serve_args([*argv, "--health-only-port", "8081"]))
     with pytest.raises(ValueError, match="must differ from --port"):
-        OmniServeCommand().validate(_parse_serve_args([*strict, "--port", "8000"]))
+        OmniServeCommand().validate(_parse_serve_args([*strict, "--port", "8081"]))
+    with pytest.raises(ValueError, match="must differ from --port"):
+        OmniServeCommand().validate(_parse_serve_args([*strict[:-1], "8000"]))
 
 
 @pytest.mark.parametrize("api_server_count", [1, 2])
