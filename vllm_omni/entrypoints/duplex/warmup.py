@@ -269,6 +269,15 @@ async def _warmup_duplex_realtime(app, args, warmup_frames: int) -> None:
             if kind is not None:
                 await _warmup_local_duplex(engine_client, plugin, kind, warmup_frames)
             return
+        if getattr(args, "ssl_certfile", None):
+            # The single-frontend probe connects to its own port over plain
+            # http:// and ws:// without a client certificate; a TLS (or mTLS)
+            # API port cannot answer it. Skip now instead of retrying /health.
+            logger.warning(
+                "Duplex warmup skipped: the API port serves TLS (--ssl-certfile) and the warmup "
+                "self-connect is plain HTTP; the first session pays cold-start costs."
+            )
+            return
         try:
             import websockets
         except ImportError:
