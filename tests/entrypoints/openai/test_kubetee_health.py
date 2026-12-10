@@ -1,25 +1,27 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
-"""L1 tests for the KubeTEE health-only listener (``--health-only-port``).
+"""L1 tests for KubeTEE strict-mTLS serving: the health-only listener
+(``--health-only-port``) and the TLS 1.3 minimum on the API listener.
 
-The module is loaded by file path so the tests need only uvicorn, FastAPI,
-httpx and cryptography, not vLLM or torch. The end-to-end case runs a real
-Uvicorn mTLS listener with the TLS keyword arguments vLLM's ``serve_http``
-forwards (``ssl_keyfile``, ``ssl_certfile``, ``ssl_ca_certs``,
-``ssl_cert_reqs``) next to the health-only listener, on loopback sockets.
+The module is loaded by file path so the tests need only uvicorn, FastAPI and
+cryptography, not vLLM or torch. The end-to-end case runs a real Uvicorn mTLS
+listener with the TLS keyword arguments vLLM's ``serve_http`` forwards
+(``ssl_keyfile``, ``ssl_certfile``, ``ssl_ca_certs``, ``ssl_cert_reqs``, plus
+``mtls_uvicorn_kwargs``) next to the health-only listener, on loopback sockets.
 """
 
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import datetime
 import importlib.util
+import json
 import socket
 import ssl
 from pathlib import Path
 from types import SimpleNamespace
 
-import httpx
 import pytest
 import uvicorn
 from cryptography import x509
@@ -92,7 +94,28 @@ def test_validate_rejects(kh, overrides, message):
         kh.validate_health_only_args(_args(**overrides))
 
 
-# --------------------------------------------------------------- ASGI routing
+# ------------------------------------------------------------- TLS 1.3 kwargs
+
+
+def test_mtls_uvicorn_kwargs_only_in_strict_mtls(kh):
+    assert kh.mtls_uvicorn_kwargs(_args()) == {"ssl_context_factory": kh.tls13_context_factory}
+    assert kh.mtls_uvicorn_kwargs(_args(health_only_port=None)) == {"ssl_context_factory": kh.tls13_context_factory}
+    for overrides in (
+        {"ssl_cert_reqs": int(ssl.CERT_OPTIONAL)},
+        {"ssl_cert_reqs": None},
+        {"ssl_ca_certs": None},
+        {"ssl_certfile": None},
+    ):
+        assert kh.mtls_uvicorn_kwargs(_args(**overrides)) == {}
+
+
+def test_tls13_context_factory_sets_the_minimum(kh):
+    base = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    assert kh.tls13_context_factory(None, lambda: base) is base
+    assert base.minimum_version == ssl.TLSVersion.TLSv1_3
+
+
+# ------------------------------------------------------- the health listener
 
 
 def _api_app(health_status: int = 200) -> FastAPI:
@@ -124,32 +147,66 @@ def _api_app(health_status: int = 200) -> FastAPI:
     return app
 
 
-async def _client(kh, app: FastAPI) -> httpx.AsyncClient:
-    transport = httpx.ASGITransport(app=kh.HealthOnlyApp(app))
-    return httpx.AsyncClient(transport=transport, base_url="http://probe")
+def _free_port() -> int:
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        return s.getsockname()[1]
+
+
+async def _exchange(port: int, data: bytes, timeout: float = 5.0) -> bytes:
+    """Send ``data``; return everything received until the peer closes."""
+    reader, writer = await asyncio.open_connection("127.0.0.1", port)
+    try:
+        writer.write(data)
+        await writer.drain()
+        return await asyncio.wait_for(reader.read(), timeout)
+    except ConnectionError:
+        return b""
+    finally:
+        writer.close()
+
+
+def _get(path: str, method: str = "GET", extra: str = "") -> bytes:
+    return f"{method} {path} HTTP/1.1\r\nHost: localhost\r\n{extra}Connection: close\r\n\r\n".encode()
+
+
+async def _wait_until(predicate, timeout: float = 10.0) -> None:
+    deadline = asyncio.get_running_loop().time() + timeout
+    while not predicate():
+        if asyncio.get_running_loop().time() > deadline:
+            raise AssertionError("condition not met in time")
+        await asyncio.sleep(0.02)
+
+
+@contextlib.asynccontextmanager
+async def _listening(kh, app):
+    port = _free_port()
+    async with kh.health_only_listener(app, _args(health_only_port=port, port=_free_port())) as server:
+        await _wait_until(lambda: server.started)
+        yield port, server
 
 
 async def test_get_health_is_forwarded_with_a_fixed_scope(kh):
     app = _api_app()
-    async with await _client(kh, app) as client:
-        response = await client.get(
-            "/health?verbose=1",
-            headers={"Authorization": "Bearer x", "X-Forwarded-For": "10.0.0.1", "Origin": "https://evil"},
+    async with _listening(kh, app) as (port, _):
+        data = await _exchange(
+            port,
+            _get("/health", extra="Authorization: Bearer x\r\nX-Forwarded-For: 10.0.0.1\r\nOrigin: https://evil\r\n"),
         )
-    assert response.status_code == 200
-    body = response.json()
-    assert body["status"] == "healthy"
-    assert body["query"] == ""  # query string dropped
-    assert body["headers"] == ["host"]  # client headers dropped
+    head, _, body = data.partition(b"\r\n\r\n")
+    assert head.startswith(b"HTTP/1.1 200 OK")
+    assert b"connection: close" in head
+    reply = json.loads(body)
+    assert reply == {"status": "healthy", "query": "", "headers": []}  # no client headers reach the API app
     assert app.state.health_calls == 1
 
 
 async def test_engine_unhealthy_is_reflected(kh):
     app = _api_app(health_status=503)
-    async with await _client(kh, app) as client:
-        response = await client.get("/health")
-    assert response.status_code == 503
-    assert response.json()["status"] == "unhealthy"
+    async with _listening(kh, app) as (port, _):
+        data = await _exchange(port, _get("/health"))
+    assert data.startswith(b"HTTP/1.1 503")
+    assert b'"unhealthy"' in data
 
 
 @pytest.mark.parametrize(
@@ -160,19 +217,43 @@ async def test_engine_unhealthy_is_reflected(kh):
         ("PUT", "/health"),
         ("GET", "/health/"),
         ("GET", "//health"),
+        ("GET", "/health?verbose=1"),
         ("GET", "/healthz"),
         ("GET", "/v1/models"),
         ("GET", "/kubetee/evidence"),
         ("POST", "/v1/images/generations"),
         ("GET", "/"),
+        ("GET", "http://localhost/health"),
     ],
 )
 async def test_everything_else_is_404(kh, method, path):
     app = _api_app()
-    async with await _client(kh, app) as client:
-        response = await client.request(method, path)
-    assert response.status_code == 404
+    async with _listening(kh, app) as (port, _):
+        data = await _exchange(port, _get(path, method))
+    assert data.startswith(b"HTTP/1.1 404"), data[:40]
     assert app.state.health_calls == 0
+
+
+@pytest.mark.parametrize(
+    "request_bytes",
+    [b"GET /health\r\n\r\n", b"GET /health HTTP/2.0\r\n\r\n", b"\r\n\r\n", b"GET  /health HTTP/1.1\r\n\r\n"],
+)
+async def test_malformed_request_line_is_400(kh, request_bytes):
+    app = _api_app()
+    async with _listening(kh, app) as (port, _):
+        data = await _exchange(port, request_bytes)
+    assert data.startswith(b"HTTP/1.1 400"), data[:40]
+    assert app.state.health_calls == 0
+
+
+async def test_websocket_upgrade_is_not_forwarded(kh):
+    app = _api_app()
+    async with _listening(kh, app) as (port, _):
+        data = await _exchange(
+            port,
+            _get("/v1/realtime", extra="Upgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: x\r\n"),
+        )
+    assert data.startswith(b"HTTP/1.1 404")
 
 
 @pytest.mark.parametrize(
@@ -186,36 +267,120 @@ async def test_everything_else_is_404(kh, method, path):
 async def test_api_server_not_serving_is_503(kh, server):
     app = _api_app()
     app.state.server = server
-    async with await _client(kh, app) as client:
-        response = await client.get("/health")
-    assert response.status_code == 503
+    status, body = await kh.api_health(app)
+    assert status == 503
+    assert b"not serving" in body
     assert app.state.health_calls == 0
 
 
-async def test_non_http_scope_is_not_forwarded(kh):
+async def test_api_health_that_hangs_or_fails_is_503(kh, monkeypatch):
+    monkeypatch.setattr(kh, "API_HEALTH_TIMEOUT_S", 0.2)
+    hang = FastAPI()
+    hang.state.server = SimpleNamespace(started=True, should_exit=False)
+
+    @hang.get("/health")
+    async def hang_health() -> None:
+        await asyncio.Event().wait()
+
+    started = asyncio.get_running_loop().time()
+    assert (await kh.api_health(hang))[0] == 503
+    assert asyncio.get_running_loop().time() - started < 2
+
+    async def broken(scope, receive, send):
+        raise RuntimeError("boom")
+
+    broken.state = SimpleNamespace(server=SimpleNamespace(started=True, should_exit=False))
+    assert (await kh.api_health(broken))[0] == 503
+
+
+async def test_idle_connections_are_dropped_and_the_cap_closes_at_accept(kh, monkeypatch):
+    monkeypatch.setattr(kh, "REQUEST_DEADLINE_S", 0.5)
+    monkeypatch.setattr(kh, "MAX_CONNECTIONS", 4)
     app = _api_app()
-    sent = []
+    async with _listening(kh, app) as (port, server):
+        idle = [await asyncio.open_connection("127.0.0.1", port) for _ in range(4)]
+        await _wait_until(lambda: server.open_connections == 4)
 
-    async def send(message):
-        sent.append(message)
+        # Over the cap: closed at accept, no answer, even for a valid request.
+        assert await _exchange(port, _get("/health"), timeout=2) == b""
+        assert server.rejected >= 1
 
-    await kh.HealthOnlyApp(app)({"type": "websocket", "path": "/health"}, None, send)
-    assert sent == []
+        # The idle connections are dropped at the deadline, without an answer.
+        for reader, _ in idle:
+            assert await asyncio.wait_for(reader.read(), 3) == b""
+        await _wait_until(lambda: server.open_connections == 0)
+        assert server.timed_out == 4
+        for _, writer in idle:
+            writer.close()
+
+        # And the listener answers again.
+        assert (await _exchange(port, _get("/health"))).startswith(b"HTTP/1.1 200")
+
+
+async def test_header_trickle_is_dropped_at_the_deadline(kh, monkeypatch):
+    monkeypatch.setattr(kh, "REQUEST_DEADLINE_S", 0.5)
+    app = _api_app()
+    async with _listening(kh, app) as (port, server):
+        reader, writer = await asyncio.open_connection("127.0.0.1", port)
+        received = b""
+        started = asyncio.get_running_loop().time()
+        try:
+            for byte in _get("/health"):
+                writer.write(bytes([byte]))
+                await writer.drain()
+                await asyncio.sleep(0.05)
+        except ConnectionError:
+            pass
+        with contextlib.suppress(ConnectionError):
+            received = await asyncio.wait_for(reader.read(), 3)
+        writer.close()
+        assert received == b""
+        assert asyncio.get_running_loop().time() - started < 3
+        assert server.timed_out == 1
+        assert app.state.health_calls == 0
+
+
+async def test_oversized_headers_are_dropped(kh):
+    app = _api_app()
+    async with _listening(kh, app) as (port, _):
+        data = await _exchange(port, _get("/health", extra="X-Pad: " + "a" * (2 * kh.MAX_HEADER_BYTES) + "\r\n"))
+    assert data == b""
     assert app.state.health_calls == 0
 
 
-async def test_listener_exit_stops_the_api_server(kh, monkeypatch):
+async def test_listener_failure_stops_the_api_server(kh, monkeypatch):
     app = _api_app()
     api = app.state.server
 
-    async def broken_serve(self, sockets=None):
+    async def broken_serve_forever(self):
         raise RuntimeError("listener died")
 
-    monkeypatch.setattr(kh._NoSignalServer, "serve", broken_serve)
-    server = kh._NoSignalServer(uvicorn.Config(kh.HealthOnlyApp(app), lifespan="off", log_config=None))
-    with socket.socket() as sock:
-        await kh._serve(server, sock, app, 1)
+    monkeypatch.setattr(kh.HealthOnlyServer, "serve_forever", broken_serve_forever)
+    sock = kh.bind_health_socket("127.0.0.1", 0)
+    server = kh.HealthOnlyServer(app, sock)
+    try:
+        await kh._serve(server, app, 1, asyncio.Event())
+    finally:
+        await server.close()
+        sock.close()
     assert api.should_exit is True
+
+
+async def test_listener_is_noop_without_port(kh):
+    app = _api_app()
+    async with kh.health_only_listener(app, _args(health_only_port=None)) as server:
+        assert server is None
+
+
+async def test_port_conflict_fails_before_serving(kh):
+    app = _api_app()
+    with socket.socket() as busy:
+        busy.bind(("127.0.0.1", 0))
+        busy.listen(1)
+        port = busy.getsockname()[1]
+        with pytest.raises(OSError):
+            async with kh.health_only_listener(app, _args(health_only_port=port)):
+                pass
 
 
 # --------------------------------------------------- end to end, real sockets
@@ -287,13 +452,15 @@ def _write_pki(tmp: Path) -> dict[str, Path]:
     return paths
 
 
-def _free_port() -> int:
-    with socket.socket() as s:
-        s.bind(("127.0.0.1", 0))
-        return s.getsockname()[1]
+class _QuietServer(uvicorn.Server):
+    """vLLM's NoSignalServer leaves signals alone; so does this stand-in."""
+
+    @contextlib.contextmanager
+    def capture_signals(self):
+        yield
 
 
-def _raw_request(port: int, request: bytes, ctx: ssl.SSLContext | None = None) -> bytes:
+def _tls_request(port: int, request: bytes, ctx: ssl.SSLContext | None) -> bytes:
     """Send one request; return the bytes received (b"" if the peer closed)."""
     with socket.create_connection(("127.0.0.1", port), timeout=5) as raw:
         if ctx is None:
@@ -310,10 +477,6 @@ def _raw_request(port: int, request: bytes, ctx: ssl.SSLContext | None = None) -
             return data
 
 
-def _get(path: str, method: str = "GET") -> bytes:
-    return f"{method} {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n".encode()
-
-
 def _client_ctx(pki, with_cert: bool, max_tls12: bool = False) -> ssl.SSLContext:
     ctx = ssl.create_default_context(ssl.Purpose.SERVER_AUTH, cafile=str(pki["ca"]))
     if with_cert:
@@ -323,21 +486,13 @@ def _client_ctx(pki, with_cert: bool, max_tls12: bool = False) -> ssl.SSLContext
     return ctx
 
 
-def _no_http_response(port: int, ctx: ssl.SSLContext) -> bool:
+def _no_http_response(port: int, ctx: ssl.SSLContext | None) -> bool:
     """True when the request got no HTTP response (TLS failure or close)."""
     try:
-        data = _raw_request(port, _get("/health"), ctx)
+        data = _tls_request(port, _get("/health"), ctx)
     except (ssl.SSLError, ConnectionError, OSError):
         return True
     return not data.startswith(b"HTTP/")
-
-
-async def _wait_until(predicate, timeout: float = 10.0) -> None:
-    deadline = asyncio.get_running_loop().time() + timeout
-    while not predicate():
-        if asyncio.get_running_loop().time() > deadline:
-            raise AssertionError("condition not met in time")
-        await asyncio.sleep(0.05)
 
 
 def _refused(port: int) -> bool:
@@ -348,14 +503,30 @@ def _refused(port: int) -> bool:
         return True
 
 
-async def test_mtls_api_port_and_health_only_port_end_to_end(kh, tmp_path):
+def _open_idle_tls(port: int, ctx: ssl.SSLContext, count: int) -> list[ssl.SSLSocket]:
+    """Complete ``count`` mTLS handshakes and send nothing."""
+    conns = []
+    for _ in range(count):
+        raw = socket.create_connection(("127.0.0.1", port), timeout=5)
+        conns.append(ctx.wrap_socket(raw, server_hostname="localhost"))
+    return conns
+
+
+async def test_mtls_api_port_and_health_only_port_end_to_end(kh, tmp_path, monkeypatch):
+    monkeypatch.setattr(kh, "REQUEST_DEADLINE_S", 1.5)
+    monkeypatch.setattr(kh, "MAX_CONNECTIONS", 4)
     pki = _write_pki(tmp_path)
     api_port, health_port = _free_port(), _free_port()
     app = _api_app()
     app.state.server = None
+    args = _args(
+        health_only_port=health_port, port=api_port, ssl_certfile=str(pki["cert"]), ssl_ca_certs=str(pki["ca"])
+    )
 
     # The API listener as vLLM's serve_http builds it: uvicorn.Config with the
-    # CLI TLS arguments, --ssl-cert-reqs 2 = ssl.CERT_REQUIRED.
+    # CLI TLS arguments (--ssl-cert-reqs 2 = ssl.CERT_REQUIRED) and the
+    # KubeTEE TLS 1.3 minimum. A small concurrency limit stands in for a
+    # saturated API listener.
     config = uvicorn.Config(
         app,
         host="127.0.0.1",
@@ -363,17 +534,18 @@ async def test_mtls_api_port_and_health_only_port_end_to_end(kh, tmp_path):
         log_config=None,
         log_level="warning",
         lifespan="off",
+        limit_concurrency=3,
         ssl_keyfile=str(pki["key"]),
         ssl_certfile=str(pki["cert"]),
         ssl_ca_certs=str(pki["ca"]),
         ssl_cert_reqs=int(ssl.CERT_REQUIRED),
+        **kh.mtls_uvicorn_kwargs(args),
     )
     config.load()
-    # vLLM's NoSignalServer leaves signals alone too; so does this stand-in.
-    api_server = kh._NoSignalServer(config)
+    assert config.ssl.minimum_version == ssl.TLSVersion.TLSv1_3
+    api_server = _QuietServer(config)
     app.state.server = api_server
 
-    args = _args(health_only_port=health_port, port=api_port, ssl_certfile=str(pki["cert"]))
     async with kh.health_only_listener(app, args) as health_server:
         assert health_server is not None
         # Bound but not accepting until the API server has started.
@@ -382,54 +554,51 @@ async def test_mtls_api_port_and_health_only_port_end_to_end(kh, tmp_path):
         api_task = asyncio.create_task(api_server.serve())
         await _wait_until(lambda: api_server.started and health_server.started)
 
-        # 1. API port: no client certificate -> the TLS handshake fails.
-        #    TLS 1.2: the server rejects during the handshake itself.
+        # 1. API port: TLS 1.2 is refused, even with a valid client certificate.
         with pytest.raises((ssl.SSLError, ConnectionError)):
-            await asyncio.to_thread(_raw_request, api_port, _get("/health"), _client_ctx(pki, False, True))
-        #    TLS 1.3: the client's handshake ends first; the server's
-        #    certificate_required alert arrives on the first read. No HTTP.
+            await asyncio.to_thread(_tls_request, api_port, _get("/health"), _client_ctx(pki, True, True))
+        #    No client certificate -> no HTTP response (TLS 1.3 alert on first read).
         assert await asyncio.to_thread(_no_http_response, api_port, _client_ctx(pki, False))
         #    Plain HTTP to the TLS port gets no HTTP response either.
         assert await asyncio.to_thread(_no_http_response, api_port, None)
 
-        # 2. API port with a CA-issued client certificate works.
-        data = await asyncio.to_thread(_raw_request, api_port, _get("/health"), _client_ctx(pki, True))
-        assert data.startswith(b"HTTP/1.1 200")
-        data = await asyncio.to_thread(_raw_request, api_port, _get("/v1/models"), _client_ctx(pki, True))
+        # 2. API port with a CA-issued client certificate over TLS 1.3 works.
+        data = await asyncio.to_thread(_tls_request, api_port, _get("/health"), _client_ctx(pki, True))
         assert data.startswith(b"HTTP/1.1 200")
 
-        # 3. Health-only port: plain HTTP, GET /health only.
-        data = await asyncio.to_thread(_raw_request, health_port, _get("/health"))
-        assert data.startswith(b"HTTP/1.1 200")
-        assert b'"healthy"' in data
-        for method, path in (("GET", "/v1/models"), ("GET", "/kubetee/evidence"), ("POST", "/health")):
-            data = await asyncio.to_thread(_raw_request, health_port, _get(path, method))
-            assert data.startswith(b"HTTP/1.1 404"), (method, path, data[:40])
-        # A TLS client gets nothing from the plain listener.
+        # 3. Health-only port: plain HTTP, GET /health only; TLS clients get nothing.
+        assert (await _exchange(health_port, _get("/health"))).startswith(b"HTTP/1.1 200")
+        assert (await _exchange(health_port, _get("/v1/models"))).startswith(b"HTTP/1.1 404")
         assert await asyncio.to_thread(_no_http_response, health_port, _client_ctx(pki, True))
 
-        # 4. API server draining -> the health port reports 503.
+        # 4. API listener saturated (idle authenticated connections at its
+        #    limit): the API answers 503, the health port still answers 200.
+        held = await asyncio.to_thread(_open_idle_tls, api_port, _client_ctx(pki, True), 3)
+        try:
+            data = await asyncio.to_thread(_tls_request, api_port, _get("/health"), _client_ctx(pki, True))
+            assert data.startswith(b"HTTP/1.1 503")
+            assert (await _exchange(health_port, _get("/health"))).startswith(b"HTTP/1.1 200")
+        finally:
+            for conn in held:
+                conn.close()
+
+        # 5. Health listener saturated (idle connections at its cap): the next
+        #    health connection is closed at accept; the API port still answers.
+        await asyncio.sleep(0.2)  # let the API listener see those closes
+        idle = [await asyncio.open_connection("127.0.0.1", health_port) for _ in range(4)]
+        await _wait_until(lambda: health_server.open_connections == 4)
+        assert await _exchange(health_port, _get("/health"), timeout=2) == b""
+        data = await asyncio.to_thread(_tls_request, api_port, _get("/health"), _client_ctx(pki, True))
+        assert data.startswith(b"HTTP/1.1 200")
+        await _wait_until(lambda: health_server.open_connections == 0, timeout=5)
+        for _, writer in idle:
+            writer.close()
+        assert (await _exchange(health_port, _get("/health"))).startswith(b"HTTP/1.1 200")
+
+        # 6. API server draining -> the health port reports 503.
         api_server.should_exit = True
-        data = await asyncio.to_thread(_raw_request, health_port, _get("/health"))
-        assert data.startswith(b"HTTP/1.1 503")
+        assert (await _exchange(health_port, _get("/health"))).startswith(b"HTTP/1.1 503")
         await asyncio.wait_for(api_task, 10)
 
-    # 5. The listener is gone with the API server.
+    # 7. The listener is gone with the API server.
     assert await asyncio.to_thread(_refused, health_port)
-
-
-async def test_listener_is_noop_without_port(kh):
-    app = _api_app()
-    async with kh.health_only_listener(app, _args(health_only_port=None)) as server:
-        assert server is None
-
-
-async def test_port_conflict_fails_before_serving(kh):
-    app = _api_app()
-    with socket.socket() as busy:
-        busy.bind(("127.0.0.1", 0))
-        busy.listen(1)
-        port = busy.getsockname()[1]
-        with pytest.raises(OSError):
-            async with kh.health_only_listener(app, _args(health_only_port=port)):
-                pass

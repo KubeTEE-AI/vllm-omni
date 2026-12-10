@@ -153,7 +153,11 @@ from vllm_omni.entrypoints.openai.images.helpers import (
     _update_if_not_none,
 )
 from vllm_omni.entrypoints.openai.kubetee_evidence import register as register_kubetee_evidence
-from vllm_omni.entrypoints.openai.kubetee_health import health_only_listener, validate_health_only_args
+from vllm_omni.entrypoints.openai.kubetee_health import (
+    health_only_listener,
+    mtls_uvicorn_kwargs,
+    validate_health_only_args,
+)
 from vllm_omni.entrypoints.openai.lora import _get_lora_from_json_str, _parse_lora_requests
 from vllm_omni.entrypoints.openai.models import serving as openai_models_serving
 from vllm_omni.entrypoints.openai.protocol.audio import (
@@ -610,6 +614,8 @@ async def omni_run_server_worker(
         # KubeTEE: plain-HTTP GET /health on --health-only-port, for probes
         # that cannot present a client certificate. Stops before the engine.
         await server_lifecycle.enter_async_context(health_only_listener(app, args))
+        # KubeTEE: with --ssl-cert-reqs 2 the API listener refuses TLS < 1.3.
+        uvicorn_kwargs.update(mtls_uvicorn_kwargs(args))
 
         shutdown_task = await serve_http(
             _TimestampMiddleware(app),
