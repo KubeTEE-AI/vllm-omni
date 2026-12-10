@@ -1,0 +1,8 @@
+# Build context for docker/kubetee/Dockerfile: only the overlaid files.
+*
+!docker/kubetee/upstream-v0.34.0.sha256
+!vllm_omni/entrypoints/openai/api_server.py
+!vllm_omni/entrypoints/openai/kubetee_evidence.py
+!vllm_omni/entrypoints/openai/kubetee_health.py
+!vllm_omni/entrypoints/cli/serve.py
+!vllm_omni/config/omni_config.py
