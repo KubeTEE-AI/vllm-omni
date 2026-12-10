@@ -152,6 +152,8 @@ from vllm_omni.entrypoints.openai.images.helpers import (
     _supports_segmentation,
     _update_if_not_none,
 )
+from vllm_omni.entrypoints.openai.kubetee_evidence import register as register_kubetee_evidence
+from vllm_omni.entrypoints.openai.kubetee_health import health_only_listener, validate_health_only_args
 from vllm_omni.entrypoints.openai.lora import _get_lora_from_json_str, _parse_lora_requests
 from vllm_omni.entrypoints.openai.models import serving as openai_models_serving
 from vllm_omni.entrypoints.openai.protocol.audio import (
@@ -386,6 +388,8 @@ async def omni_run_server_worker(
     **uvicorn_kwargs: object,
 ) -> None:
     """Run a single API server worker."""
+    # KubeTEE: reject a bad --health-only-port before the engine loads.
+    validate_health_only_args(args)
     _limit_api_server_torch_threads()
     api_server_count = _resolve_api_server_count(args, client_config)
 
@@ -455,6 +459,8 @@ async def omni_run_server_worker(
         remove_route_from_app(app, "/v1/models", {"GET"})  # Remove upstream /v1/models to use omni's handler
         remove_route_from_app(app, "/health", {"GET"})
         app.include_router(router)
+        # KubeTEE: GET /kubetee/evidence, mounted only on a strict-mTLS listener.
+        register_kubetee_evidence(app, args)
         get_od_config = getattr(engine_client, "get_diffusion_od_config", None)
         od_config = get_od_config() if callable(get_od_config) else None
         model_class_name = getattr(od_config, "model_class_name", None) or getattr(args, "model_class_name", None)
@@ -600,6 +606,10 @@ async def omni_run_server_worker(
             # One frontend retries a self-connect; multiple frontends warm
             # their owned replica groups through the local engine.
             warmup_task = asyncio.create_task(_warmup_duplex_realtime(app, args, duplex_warmup_frames))
+
+        # KubeTEE: plain-HTTP GET /health on --health-only-port, for probes
+        # that cannot present a client certificate. Stops before the engine.
+        await server_lifecycle.enter_async_context(health_only_listener(app, args))
 
         shutdown_task = await serve_http(
             _TimestampMiddleware(app),
